@@ -47,6 +47,7 @@ from verl import DataProto
 from verl.models.transformers.monkey_patch import apply_monkey_patch
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
+from verl.trainer.config import WeightedGRPOConfig
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.activation_offload import enable_activation_offloading
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
@@ -85,6 +86,7 @@ from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerCon
 from verl.utils.profiler.performance import reduce_timing, topk_reduce_ratio_min_max
 from verl.utils.py_functional import convert_to_regular_types
 from verl.utils.ray_utils import get_event_loop
+from verl.workers.actor.components import SampleWeightHead
 from verl.workers.config import FSDPCriticConfig, FSDPEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.config.optimizer import build_optimizer
 from verl.workers.rollout import get_rollout_class
@@ -183,6 +185,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         self.role = role
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
+
+        self._weighted_grpo_enabled = bool(
+            OmegaConf.select(self.config, "algorithm.weighted_grpo.enable", default=False)
+        )
+        self._has_weighted_grpo_head = False
+        if self._weighted_grpo_enabled:
+            with open_dict(self.config.actor):
+                if not self.config.actor.get("weighted_grpo", None):
+                    self.config.actor.weighted_grpo = self.config.algorithm.get("weighted_grpo", None)
 
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
@@ -438,6 +449,32 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 }
                 actor_module = get_peft_model(actor_module, LoraConfig(**lora_config))
 
+        weighted_cfg: Optional[WeightedGRPOConfig] = None
+        if role == "actor" and self._weighted_grpo_enabled:
+            cfg_dict = self.config.algorithm.get("weighted_grpo", None)
+            if cfg_dict is not None:
+                weighted_cfg = omega_conf_to_dataclass(cfg_dict, WeightedGRPOConfig)
+        if weighted_cfg is not None and weighted_cfg.enable:
+            hidden_dim = getattr(actor_module.config, "hidden_size", None)
+            if hidden_dim is None and hasattr(actor_module.config, "text_config"):
+                hidden_dim = getattr(actor_module.config.text_config, "hidden_size", None)
+            if hidden_dim is None:
+                raise ValueError("Unable to infer hidden_size for Weighted GRPO head")
+            actor_module.add_module(
+                "weighted_grpo_head",
+                SampleWeightHead(
+                    input_dim=hidden_dim,
+                    hidden_dim=weighted_cfg.mlp_hidden_dim,
+                    dropout=weighted_cfg.dropout,
+                    layer_norm_eps=weighted_cfg.layer_norm_eps,
+                ),
+            )
+            self._has_weighted_grpo_head = True
+            if self.rank == 0:
+                print(
+                    f"[Weighted-GRPO] Added sample weight head (hidden={hidden_dim}, proj={weighted_cfg.mlp_hidden_dim})"
+                )
+
         self.use_orig_params = fsdp_config.get("use_orig_params", False)
         if self.config.actor.get("freeze_vision_tower", False):
             vision_tower = get_vl_model_vision_tower(actor_module)
@@ -674,6 +711,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         params = convert_weight_keys(
             params, getattr(self.actor_module_fsdp, "_fsdp_wrapped_module", self.actor_module_fsdp)
         )
+        if self._has_weighted_grpo_head and isinstance(params, dict):
+            params = {k: v for k, v in params.items() if not k.startswith("weighted_grpo_head")}
 
         # Special handling for LoRA with sleep_level=2:
         # When sleep_level=2, base model weights are destroyed during each sleep cycle.
@@ -689,6 +728,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             base_model_params = convert_weight_keys(
                 base_model_params, getattr(self.actor_module_fsdp, "_fsdp_wrapped_module", self.actor_module_fsdp)
             )
+            if self._has_weighted_grpo_head:
+                base_model_params = {
+                    k: v for k, v in base_model_params.items() if not k.startswith("weighted_grpo_head")
+                }
 
         log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
         if self._is_offload_param:

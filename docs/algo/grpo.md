@@ -60,6 +60,28 @@ Configure the following to enable DrGRPO, with all other parameters the same as 
 - `actor_rollout_ref.actor.use_kl_loss`: Please set it to False for DrGRPO
 - `algorithm.norm_adv_by_std_in_grpo`: False, which turns off standard deviation norm
 
+### Weighted-GRPO Sample Reweighting
+
+Some prompts contain both "easy" and "hard" responses inside the same GRPO group. The vanilla loss weights every
+response equally, so high-value hard positives provide the same gradient signal as already-solved responses. Starting
+from this release you can enable a light-weight per-sample weighting head that looks at the final hidden state of each
+response and learns a small two-layer MLP to slightly tilt the contribution of each sample before the policy gradient is
+computed.
+
+Configuration knobs:
+
+- `algorithm.weighted_grpo.enable`: master toggle for the feature. Disabled by default.
+- `algorithm.weighted_grpo.mlp_hidden_dim`: hidden size of the auxiliary MLP (default 1024).
+- `algorithm.weighted_grpo.dropout` / `layer_norm_eps`: regularization options for the head.
+- `algorithm.weighted_grpo.temperature`: temperature used inside the per-group softmax. Large values keep weights close to
+  uniform, small values create sharper preferences.
+- `algorithm.weighted_grpo.epsilon`: optional clamp that limits how far a sample weight can deviate from the uniform `1/K` baseline.
+
+When enabled, the actor automatically attaches the weighting head before FSDP wrapping, retains each prompt `uid` so that
+group-wise softmax can be computed, and multiplies the token-level advantages by the learned weights before calling the
+standard GRPO/GSPO losses. The extra parameters stay on the training-only model; when checkpoints are synced to rollout
+engines (vLLM, HF, etc.) the new weights are filtered out so inference remains unchanged.
+
 ## Reference Example
 
 Qwen2.5 GRPO training log and commands: [link](https://github.com/eric-haibin-lin/verl-data/blob/experiments/gsm8k/qwen2-7b-fsdp2.log)

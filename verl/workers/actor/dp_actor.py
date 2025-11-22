@@ -19,6 +19,7 @@ Single Process Actor
 
 import logging
 import os
+from typing import Optional
 
 import torch
 from torch import nn
@@ -27,7 +28,9 @@ from torch.distributed.tensor import DTensor
 
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
+from verl.trainer.config import WeightedGRPOConfig
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.weighted_grpo import build_group_ids_tensor, normalize_group_weights
 from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
@@ -82,10 +85,12 @@ class DataParallelPPOActor(BasePPOActor):
             else entropy_from_logits
         )
         self.device_name = get_device_name()
+        weighted_cfg = getattr(self.config, "weighted_grpo", None)
+        self._weighted_grpo_enabled = bool(getattr(weighted_cfg, "enable", False))
 
     def _forward_micro_batch(
-        self, micro_batch, temperature, calculate_entropy=False
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self, micro_batch, temperature, calculate_entropy: bool = False, return_response_hidden: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """
         Returns:
             entropy: # (bs, response_len)
@@ -97,6 +102,11 @@ class DataParallelPPOActor(BasePPOActor):
             from verl.utils.model import extract_multi_modal_inputs
 
             multi_modal_inputs = extract_multi_modal_inputs(micro_batch["multi_modal_inputs"])
+
+        if return_response_hidden and self.use_fused_kernels:
+            raise RuntimeError("Weighted GRPO head is incompatible with fused kernels.")
+
+        response_hidden = None
 
         with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
             input_ids = micro_batch["input_ids"]
@@ -173,6 +183,7 @@ class DataParallelPPOActor(BasePPOActor):
                     position_ids=position_ids_rmpad,
                     **multi_modal_inputs,
                     use_cache=False,
+                    output_hidden_states=return_response_hidden,
                     **extra_args,
                 )  # prevent model thinks we are generating
 
@@ -233,6 +244,22 @@ class DataParallelPPOActor(BasePPOActor):
                     batch=batch_size,
                     seqlen=seqlen,
                 )
+                if return_response_hidden:
+                    hidden_rmpad = output.hidden_states[-1].squeeze(0)
+                    if self.use_ulysses_sp:
+                        hidden_rmpad = gather_outputs_and_unpad(
+                            hidden_rmpad,
+                            gather_dim=0,
+                            unpad_dim=0,
+                            padding_size=pad_size,
+                        )
+                    full_hidden = pad_input(
+                        hidden_states=hidden_rmpad,
+                        indices=indices,
+                        batch=batch_size,
+                        seqlen=seqlen,
+                    )
+                    response_hidden = full_hidden[:, -response_length - 1 : -1, :]
 
                 # only return response part:
                 if calculate_entropy:
@@ -251,6 +278,7 @@ class DataParallelPPOActor(BasePPOActor):
                     position_ids=position_ids,
                     **multi_modal_inputs,
                     use_cache=False,
+                    output_hidden_states=return_response_hidden,
                     **extra_args,
                 )  # prevent model thinks we are generating
 
@@ -269,8 +297,10 @@ class DataParallelPPOActor(BasePPOActor):
                             entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
                         else:
                             entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
+                    if return_response_hidden:
+                        response_hidden = output.hidden_states[-1][:, -response_length - 1 : -1, :]
 
-            return entropy, log_probs
+            return entropy, log_probs, response_hidden
 
     def _optimizer_step(self):
         assert self.config.grad_clip is not None
@@ -336,7 +366,7 @@ class DataParallelPPOActor(BasePPOActor):
             micro_batch = micro_batch.to(get_device_id())
             model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
             with torch.no_grad():
-                entropy, log_probs = self._forward_micro_batch(
+                entropy, log_probs, _ = self._forward_micro_batch(
                     model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
                 )
             log_probs_lst.append(log_probs)
@@ -383,6 +413,9 @@ class DataParallelPPOActor(BasePPOActor):
 
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
+        need_sample_weights = self._should_compute_sample_weights()
+        if need_sample_weights:
+            non_tensor_select_keys.append("uid")
 
         data = data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
 
@@ -426,9 +459,21 @@ class DataParallelPPOActor(BasePPOActor):
                     calculate_entropy = False
                     if entropy_coeff != 0:
                         calculate_entropy = True
-                    entropy, log_prob = self._forward_micro_batch(
-                        model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
+                    entropy, log_prob, response_hidden = self._forward_micro_batch(
+                        model_inputs,
+                        temperature=temperature,
+                        calculate_entropy=calculate_entropy,
+                        return_response_hidden=need_sample_weights,
                     )
+
+                    if need_sample_weights:
+                        advantages = self._apply_sample_weights(
+                            advantages=advantages,
+                            response_mask=response_mask,
+                            response_hidden=response_hidden,
+                            model_inputs=model_inputs,
+                            metrics=micro_batch_metrics,
+                        )
 
                     # for fully_async_policy recipe
                     if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
@@ -510,4 +555,114 @@ class DataParallelPPOActor(BasePPOActor):
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()
+        return metrics
+
+    def _should_compute_sample_weights(self) -> bool:
+        return self.actor_optimizer is not None and self._weighted_grpo_enabled
+
+    def _apply_sample_weights(
+        self,
+        advantages: torch.Tensor,
+        response_mask: torch.Tensor,
+        response_hidden: Optional[torch.Tensor],
+        model_inputs: dict,
+        metrics: dict,
+    ) -> torch.Tensor:
+        cfg: Optional[WeightedGRPOConfig] = getattr(self.config, "weighted_grpo", None)
+        if cfg is None or not cfg.enable or response_hidden is None:
+            return advantages
+
+        head = self._get_weighted_grpo_head()
+        if head is None:
+            return advantages
+
+        uid_field = model_inputs.get("uid")
+        if uid_field is None:
+            return advantages
+        if isinstance(uid_field, torch.Tensor):
+            uid_values = uid_field.cpu().tolist()
+        elif hasattr(uid_field, "tolist") and not isinstance(uid_field, list):
+            uid_values = uid_field.tolist()
+        else:
+            uid_values = list(uid_field)
+        if len(uid_values) != advantages.size(0):
+            return advantages
+
+        group_ids = build_group_ids_tensor(uid_values, advantages.device)
+        if group_ids.numel() == 0:
+            return advantages
+
+        last_hidden = self._gather_last_response_hidden(response_hidden, response_mask)
+        if last_hidden is None:
+            return advantages
+        first_param = next(head.parameters(), None)
+        head_dtype = first_param.dtype if first_param is not None else last_hidden.dtype
+        last_hidden = last_hidden.to(head_dtype)
+
+        logits = head(last_hidden).squeeze(-1)
+        score = torch.sigmoid(logits)
+        weights = normalize_group_weights(score.to(torch.float32), group_ids, cfg.temperature, cfg.epsilon)
+        weight_metrics = self._build_weight_metrics(weights, group_ids, advantages, response_mask)
+        metrics.update(weight_metrics)
+        weights = weights.to(advantages.dtype)
+        return advantages * weights.unsqueeze(-1)
+
+    def _get_weighted_grpo_head(self) -> Optional[nn.Module]:
+        for attr in [None, "module", "_fsdp_wrapped_module"]:
+            module = self.actor_module if attr is None else getattr(self.actor_module, attr, None)
+            if module is None:
+                continue
+            head = getattr(module, "weighted_grpo_head", None)
+            if head is not None:
+                return head
+        return None
+
+    def _gather_last_response_hidden(
+        self, response_hidden: torch.Tensor, response_mask: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        if response_hidden is None:
+            return None
+        raw_lengths = response_mask.sum(dim=-1)
+        lengths = raw_lengths.clamp(min=1).long()
+        gather_idx = (lengths - 1).unsqueeze(-1).unsqueeze(-1)
+        gather_idx = gather_idx.expand(-1, 1, response_hidden.size(-1))
+        last_hidden = torch.gather(response_hidden, 1, gather_idx).squeeze(1)
+        mask = (raw_lengths > 0).unsqueeze(-1)
+        if not mask.all():
+            last_hidden = last_hidden * mask
+        return last_hidden
+
+    def _build_weight_metrics(
+        self,
+        weights: torch.Tensor,
+        group_ids: torch.Tensor,
+        advantages: torch.Tensor,
+        response_mask: torch.Tensor,
+    ) -> dict:
+        metrics = {}
+        weights_detached = weights.detach()
+        metrics["actor/sample_weight_mean"] = weights_detached.mean().item()
+        if weights_detached.numel() > 1:
+            metrics["actor/sample_weight_std"] = weights_detached.std(unbiased=False).item()
+            entropy = -(weights_detached * weights_detached.clamp_min(1e-6).log()).mean()
+            metrics["actor/sample_weight_entropy"] = entropy.item()
+        num_groups = int(group_ids.max().item()) + 1 if group_ids.numel() > 0 else 0
+        if num_groups > 0:
+            group_sums = torch.zeros(num_groups, dtype=weights_detached.dtype, device=weights_detached.device)
+            group_sums.index_add_(0, group_ids, weights_detached)
+            metrics["actor/sample_weight_group_err"] = torch.max(torch.abs(group_sums - 1.0)).item()
+            group_sizes = torch.zeros_like(group_sums)
+            group_sizes.index_add_(0, group_ids, torch.ones_like(weights_detached))
+            uniform = torch.reciprocal(group_sizes.index_select(0, group_ids).clamp_min(1.0))
+            metrics["actor/sample_weight_uniform_dev"] = torch.mean(
+                torch.abs(weights_detached - uniform)
+            ).item()
+        sample_adv = (advantages * response_mask).sum(dim=-1).detach()
+        if sample_adv.numel() > 1:
+            w_centered = weights_detached - weights_detached.mean()
+            a_centered = sample_adv - sample_adv.mean()
+            denom = (w_centered.norm() * a_centered.norm()).clamp_min(1e-6)
+            if denom > 0:
+                corr = torch.sum(w_centered * a_centered) / denom
+                metrics["actor/sample_weight_adv_corr"] = corr.item()
         return metrics

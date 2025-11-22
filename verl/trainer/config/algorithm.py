@@ -17,7 +17,13 @@ from typing import Any, Optional
 
 from verl.base_config import BaseConfig
 
-__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig"]
+__all__ = [
+    "AlgoConfig",
+    "FilterGroupsConfig",
+    "KLControlConfig",
+    "RolloutCorrectionConfig",
+    "WeightedGRPOConfig",
+]
 
 
 @dataclass
@@ -331,6 +337,18 @@ class RolloutCorrectionConfig(BaseConfig):
 
 
 @dataclass
+class WeightedGRPOConfig(BaseConfig):
+    """Configuration for per-sample weighting inside GRPO updates."""
+
+    enable: bool = False
+    mlp_hidden_dim: int = 1024
+    dropout: float = 0.0
+    layer_norm_eps: float = 1e-5
+    temperature: float = 4.0
+    epsilon: float = 0.05
+
+
+@dataclass
 class AlgoConfig(BaseConfig):
     """Configuration for the algorithm.
 
@@ -376,3 +394,4 @@ class AlgoConfig(BaseConfig):
     # Rollout Correction: corrects off-policy issues (policy mismatch, model staleness, distribution shifts)
     # Set to None to disable, use RolloutCorrectionConfig presets (e.g., .tis(), .mis()), or pass dict
     rollout_correction: Optional[RolloutCorrectionConfig] = None
+    weighted_grpo: Optional[WeightedGRPOConfig] = None
