@@ -1,0 +1,12 @@
+torch
+torchvision
+segmentation-models-pytorch
+transformers
+sentence-transformers
+albumentations
+opencv-python
+pyyaml
+tqdm
+numpy
+scikit-learn
+pandas

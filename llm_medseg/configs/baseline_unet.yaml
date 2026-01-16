@@ -1,0 +1,20 @@
+dataset:
+  name: kvasir
+  root: data/kvasir
+  img_size: 352
+  split_seed: 42
+  val_ratio: 0.1
+  test_ratio: 0.2
+model:
+  name: unet
+  num_classes: 1
+  in_channels: 3
+train:
+  batch_size: 8
+  epochs: 80
+  lr: 0.001
+  weight_decay: 0.0001
+  num_workers: 4
+  amp: true
+output_dir: checkpoints
+results_dir: results
